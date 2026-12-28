@@ -86,6 +86,58 @@ async def test_dropped_async_stream_releases_its_payloads(read: bool) -> None:
             assert ref() is None
 
 
+async def test_async_stream_early_break_releases_payloads() -> None:
+    frame = b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=frame + frame)
+
+    async with AsyncOpenAI(
+        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        stream = await client.responses.create(model="test", input="test", stream=True)
+        ref = weakref.ref(stream)
+        iterator = stream.__aiter__()
+        async for event in iterator:
+            assert event.type == "response.output_text.delta"
+            break
+        await iterator.aclose()
+        del iterator, event, stream
+        if sys.implementation.name == "cpython":
+            assert ref() is None
+
+
+@pytest.mark.parametrize("close_via", ["aclose", "context"])
+async def test_closing_unread_async_stream_does_not_materialize_iterator(close_via: str) -> None:
+    frame = b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+    started = False
+
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=frame)
+
+    async with AsyncOpenAI(
+        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        stream = await client.responses.create(model="test", input="test", stream=True)
+        original_stream = stream.__stream__
+
+        def tracking_stream() -> AsyncIterator[Any]:
+            nonlocal started
+            started = True
+            return original_stream()
+
+        stream.__stream__ = tracking_stream  # type: ignore[method-assign]
+        if close_via == "aclose":
+            await stream.aclose()
+        else:
+            async with stream:
+                pass
+
+        assert not started
+        assert "_iterator" not in stream.__dict__
+        assert stream.response.is_closed
+
+
 @pytest.mark.parametrize("mode", ["async", "aiohttp"])
 @pytest.mark.parametrize("ending", ["complete", "truncate", "stall", "trickle"])
 async def test_done_http11_connection_reuse(mode: str, ending: str, http_module: Any) -> None:

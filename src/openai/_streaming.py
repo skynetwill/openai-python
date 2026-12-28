@@ -320,7 +320,11 @@ class AsyncStream(Generic[_T]):
 
         Automatically called if the response body is read to completion.
         """
-        await _close_stream(self._iterator, self.response)
+        iterator = self.__dict__.get("_iterator")
+        if iterator is None:
+            await self.response.aclose()
+        else:
+            await _close_stream(iterator, self.response)
 
     async def aclose(self) -> None:
         """Close the response and release the connection. Alias for `close()`."""
