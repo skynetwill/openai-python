@@ -187,7 +187,10 @@ class AsyncStream(Generic[_T]):
         self._client = client
         self._options = _stream_options(options) if type(self) is AsyncStream else options
         self._decoder = client._make_sse_decoder()
-        self._iterator = self.__stream__()
+
+    @cached_property
+    def _iterator(self) -> AsyncIterator[_T]:
+        return self.__stream__()
 
     async def __anext__(self) -> _T:
         return await self._iterator.__anext__()
@@ -196,27 +199,42 @@ class AsyncStream(Generic[_T]):
         async for item in self._iterator:
             yield item
 
-    async def _iter_events(self) -> AsyncIterator[ServerSentEvent]:
+    def _iter_events(self) -> AsyncIterator[ServerSentEvent]:
+        return self._read_events(self.response, self._decoder)
+
+    @staticmethod
+    async def _read_events(
+        response: httpx2.Response, decoder: SSEDecoder | SSEBytesDecoder
+    ) -> AsyncIterator[ServerSentEvent]:
         async with AsyncExitStack() as cleanup:
             try:
-                chunks = self.response.aiter_bytes()
+                chunks = response.aiter_bytes()
                 cleanup.push_async_callback(_close_paused, chunks)
-                events = self._decoder.aiter_bytes(chunks)
+                events = decoder.aiter_bytes(chunks)
                 cleanup.push_async_callback(_close_paused, events)
                 async for sse in events:
                     yield sse
                     del sse
             except timeout_exceptions() as err:
-                raise APITimeoutError(request=self.response.request) from err
+                raise APITimeoutError(request=response.request) from err
             except request_exceptions() as err:
-                raise APIConnectionError(request=self.response.request) from err
+                raise APIConnectionError(request=response.request) from err
 
-    async def __stream__(self) -> AsyncIterator[_T]:
-        cast_to = cast(Any, self._cast_to)
-        response = self.response
-        process_data = self._client._process_response_data
-        iterator = self._iter_events()
-        legacy = self._options is None or self._options.stream_mode == "legacy"
+    def __stream__(self) -> AsyncIterator[_T]:
+        # As in `Stream`, a paused generator must not own the stream that owns it.
+        # Otherwise a dropped stream keeps its connection until cyclic GC runs.
+        return self._stream_events(self._iter_events(), self.response, self._client, self._cast_to, self._options)
+
+    @staticmethod
+    async def _stream_events(
+        iterator: AsyncIterator[ServerSentEvent],
+        response: httpx2.Response,
+        client: AsyncOpenAI,
+        cast_to: type[_T],
+        options: FinalRequestOptions | None,
+    ) -> AsyncIterator[_T]:
+        process_data = client._process_response_data
+        legacy = options is None or options.stream_mode == "legacy"
 
         failed = False
         try:
@@ -243,7 +261,7 @@ class AsyncStream(Generic[_T]):
 
                         raise APIError(
                             message=message,
-                            request=self.response.request,
+                            request=response.request,
                             body=data["error"],
                         )
 
@@ -260,13 +278,13 @@ class AsyncStream(Generic[_T]):
 
                         raise APIError(
                             message=message,
-                            request=self.response.request,
+                            request=response.request,
                             body=data["error"],
                         )
 
                     yield process_data(
                         data={"data": data, "event": sse.event}
-                        if self._options is not None and self._options.synthesize_event_and_data
+                        if options is not None and options.synthesize_event_and_data
                         else data,
                         cast_to=cast_to,
                         response=response,

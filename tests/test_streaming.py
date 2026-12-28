@@ -66,6 +66,26 @@ def test_dropped_sync_stream_releases_its_payloads(read: bool) -> None:
             assert ref() is None
 
 
+@pytest.mark.parametrize("read", [False, True])
+async def test_dropped_async_stream_releases_its_payloads(read: bool) -> None:
+    frame = b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+
+    def respond(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=frame + frame)
+
+    async with AsyncOpenAI(
+        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        stream = await client.responses.create(model="test", input="test", stream=True)
+        ref = weakref.ref(stream)
+        if read:
+            event = await stream.__anext__()
+            assert event.type == "response.output_text.delta"
+        del stream
+        if sys.implementation.name == "cpython":
+            assert ref() is None
+
+
 @pytest.mark.parametrize("mode", ["async", "aiohttp"])
 @pytest.mark.parametrize("ending", ["complete", "truncate", "stall", "trickle"])
 async def test_done_http11_connection_reuse(mode: str, ending: str, http_module: Any) -> None:
