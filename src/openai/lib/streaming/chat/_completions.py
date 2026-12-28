@@ -420,7 +420,7 @@ class ChatCompletionStreamState(Generic[ResponseFormatT]):
                     construct_type(
                         type_=ParsedChoiceSnapshot,
                         value={
-                            **choice.model_dump(exclude_unset=True, exclude={"delta"}),
+                            **choice.model_dump(exclude_unset=True, exclude={"delta", "logprobs"}),
                             "message": accumulate_delta({}, cast("dict[object, object]", choice.delta.to_dict())),
                         },
                     ),
