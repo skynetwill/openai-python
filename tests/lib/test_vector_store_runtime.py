@@ -318,11 +318,8 @@ def test_batch_upload_failure_preserves_backend_cleanup(backend: str, monkeypatc
                 else:
                     pytest.fail("upload failure did not propagate")
                 if backend == "asyncio":
-                    # gather propagates the first failure without cancelling its sibling.
-                    assert events == []
-                    release.set()
-                    await finished.wait()
-                    assert events == ["second-finished", "second-cleaned"]
+                    # Failure stops queued work and waits for in-flight uploads to clean up.
+                    assert events == ["second-cleaned"]
                 else:
                     assert events == ["second-cleaned"]
 

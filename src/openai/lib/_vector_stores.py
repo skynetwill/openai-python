@@ -506,20 +506,36 @@ async def async_upload_and_poll_vector_store_file_batch(
     async_library = sniffio.current_async_library()
 
     if async_library == "asyncio":
+        failed = False
 
         async def asyncio_upload_file(semaphore: asyncio.Semaphore, file: FileTypes) -> None:
+            nonlocal failed
             async with semaphore:
-                file_obj = await resource._client.files.create(
-                    file=file,
-                    purpose="assistants",
-                )
+                if failed:
+                    return
+                try:
+                    file_obj = await resource._client.files.create(
+                        file=file,
+                        purpose="assistants",
+                    )
+                except BaseException:
+                    failed = True
+                    raise
                 uploaded_files.append(file_obj)
 
         semaphore = asyncio.Semaphore(max_concurrency)
 
-        tasks = [asyncio_upload_file(semaphore, file) for file in files]
+        tasks = [asyncio.create_task(asyncio_upload_file(semaphore, file)) for file in files]
 
-        await asyncio.gather(*tasks)
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            failed = True
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
     elif async_library == "trio":
         # We only import if the library is being used.
         import trio
