@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Dict, Union, Mapping, Iterable, Optional
 from typing_extensions import assert_never
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
+import anyio
 import httpx2
 import sniffio
 
@@ -525,16 +526,26 @@ async def async_upload_and_poll_vector_store_file_batch(
 
         semaphore = asyncio.Semaphore(max_concurrency)
 
-        tasks = [asyncio.create_task(asyncio_upload_file(semaphore, file)) for file in files]
-
+        tasks: list[asyncio.Task[None]] = []
         try:
-            await asyncio.gather(*tasks)
+            for file in files:
+                tasks.append(asyncio.create_task(asyncio_upload_file(semaphore, file)))
+            pending: set[asyncio.Task[None]] = set(tasks)
+            while pending:
+                # asyncio.gather() cancels child tasks when the waiter is cancelled,
+                # which can abort async `finally:` cleanup under anyio.
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    exception = task.exception()
+                    if exception is not None:
+                        raise exception
         except BaseException:
             failed = True
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
             raise
     elif async_library == "trio":
         # We only import if the library is being used.

@@ -293,7 +293,7 @@ def test_batch_upload_failure_preserves_backend_cleanup(backend: str, monkeypatc
         else:
 
             async def run() -> None:
-                started, release, finished = anyio.Event(), anyio.Event(), anyio.Event()
+                started, release = anyio.Event(), anyio.Event()
 
                 async def upload(*, file: Any, purpose: str) -> SimpleNamespace:
                     assert purpose == "assistants"
@@ -307,7 +307,6 @@ def test_batch_upload_failure_preserves_backend_cleanup(backend: str, monkeypatc
                         return SimpleNamespace(id="second")
                     finally:
                         events.append("second-cleaned")
-                        finished.set()
 
                 target = batches_module.AsyncFileBatches(cast(Any, Mock(files=SimpleNamespace(create=upload))))
                 monkeypatch.setattr(target, "create_and_poll", create)
@@ -317,11 +316,8 @@ def test_batch_upload_failure_preserves_backend_cleanup(backend: str, monkeypatc
                     assert_failure(exc)
                 else:
                     pytest.fail("upload failure did not propagate")
-                if backend == "asyncio":
-                    # Failure stops queued work and waits for in-flight uploads to clean up.
-                    assert events == ["second-cleaned"]
-                else:
-                    assert events == ["second-cleaned"]
+                # Failure stops queued work and waits for in-flight uploads to clean up.
+                assert events == ["second-cleaned"]
 
             anyio.run(run, backend=backend)
     finally:
@@ -360,6 +356,37 @@ def test_batch_upload_cancellation_preserves_stream_ownership(backend: str, monk
             create.assert_not_called()
 
     anyio.run(run, backend=backend)
+
+
+def test_batch_upload_cancellation_waits_for_async_finally_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        started = anyio.Event()
+        cleaned: list[bool] = []
+
+        async def upload(**kwargs: Any) -> Any:
+            assert kwargs["purpose"] == "assistants"
+            started.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                await anyio.sleep(0.01)
+                cleaned.append(True)
+
+        target = batches_module.AsyncFileBatches(cast(Any, Mock(files=SimpleNamespace(create=upload))))
+        create = AsyncMock()
+        monkeypatch.setattr(target, "create_and_poll", create)
+
+        async def call() -> None:
+            await target.upload_and_poll("vs-probe", files=[b"synthetic"])
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(call)
+            await started.wait()
+            group.cancel_scope.cancel()
+        assert cleaned == [True]
+        create.assert_not_called()
+
+    anyio.run(run, backend="asyncio")
 
 
 async def test_unsupported_async_backend_fails_before_upload(monkeypatch: pytest.MonkeyPatch) -> None:
